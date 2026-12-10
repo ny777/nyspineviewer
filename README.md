@@ -116,7 +116,7 @@ entry/src/main/resources/rawfile/web/   WebView 渲染层（player-host.js + spi
 ### v1.3.0（2026-12-10）
 
 **新功能**
-- BD2extractor（https://github.com/ny777/bd2extractor）导入增强：自动读取包内 `_skin_manifest.json` 清单
+- BD2extractor（ https://github.com/ny777/bd2extractor ）导入增强：自动读取包内 `_skin_manifest.json` 清单
   - 按角色中文名合并分组：同角色多个包（普通版/审查版、不同类别）导入后归入同一角色组，不再按 zip 文件名拆散
   - 模型名加类别中文前缀（如「主立绘·char000001」「约会立绘·illust_dating12」「Ultimate·cutscene_char000001」）
   - 静态立绘图集包（纯图片、无骨骼）导入时明确提示「静态图集不支持」，不再报通用错误
