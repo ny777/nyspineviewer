@@ -14,6 +14,7 @@ import { detectFormat, detectSpineVersionFromText } from '../core/SpineVersionDe
 import { spineVersionToString } from '../core/SpineVersion';
 import { peekSkelBinaryFile } from '../core/SpineBinaryPeeker';
 import { Live2DConfig, parseLive2DConfig } from './Live2DConfig';
+import { SkinManifest, parseSkinManifest } from './SkinManifest';
 
 const TAG = 'SpineModelLibrary';
 /** 哈希流式读取块大小（256KB）。 */
@@ -111,6 +112,8 @@ class ZipStage {
   stagingDir: string = '';
   zipTmpPath: string = '';
   skelFiles: Array<string> = new Array<string>();
+  /** BD2 打包清单（存在时启用导入增强：角色分组/中文名/静态包识别），无清单为 null。 */
+  manifest: SkinManifest | null = null;
 }
 
 /** 模型库单例。 */
@@ -212,6 +215,22 @@ export class SpineModelLibrary {
   }
 
   /**
+   * 读取解压根目录下的 BD2 _skin_manifest.json 打包清单。
+   * 不存在、读取或解析失败一律返回 null（调用方按「无清单」回退常规导入行为）。
+   */
+  private readSkinManifest(stagingDir: string): SkinManifest | null {
+    const manifestPath = `${stagingDir}/_skin_manifest.json`;
+    if (!fileIo.accessSync(manifestPath, fileIo.AccessModeType.EXIST)) {
+      return null;
+    }
+    try {
+      return parseSkinManifest(fileIo.readTextSync(manifestPath));
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /**
    * 批量导入多个 ZIP：单模型 ZIP 归入 fallbackGroup；含 ≥2 个模型的 ZIP
    * 自动以 ZIP 显示名建组。单 ZIP 失败仅记录，不中断整批。
    * 内容哈希判重：与库内既有模型或本批已导入模型重复时跳过并计数。
@@ -239,7 +258,7 @@ export class SpineModelLibrary {
         let stage: ZipStage | null = null;
         try {
           stage = await this.stageZip(uri);
-          const group = stage.skelFiles.length >= 2 ? zipDisplayName(uri) : fallbackGroup;
+          const group = this.resolveImportGroup(stage, uri, fallbackGroup);
           const staged = await this.importStaged(stage, group, seenHashes);
           if (staged.imported.length > 0) {
             indexDirty = true;
@@ -254,7 +273,13 @@ export class SpineModelLibrary {
           }
         } catch (err) {
           console.error(`${TAG} importBatch zip failed: ${JSON.stringify(err)}`);
-          result.failedZips.push(zipDisplayName(uri));
+          const displayName = zipDisplayName(uri);
+          const message = err instanceof Error ? err.message : '';
+          if (message.includes('静态立绘图集')) {
+            result.failedZips.push(`${displayName}（静态图集不支持）`);
+          } else {
+            result.failedZips.push(displayName);
+          }
         } finally {
           if (stage !== null) {
             this.cleanupTemp(stage.stagingDir, stage.zipTmpPath);
@@ -269,6 +294,14 @@ export class SpineModelLibrary {
       }
     }
     return result;
+  }
+
+  /** 导入分组：BD2 包按清单角色名（ship）分组（同角色多包归并）；普通包沿用 zip 显示名/fallback 逻辑。 */
+  private resolveImportGroup(stage: ZipStage, zipUri: string, fallbackGroup: string): string {
+    if (stage.manifest !== null && stage.manifest.ship.length > 0) {
+      return stage.manifest.ship;
+    }
+    return stage.skelFiles.length >= 2 ? zipDisplayName(zipUri) : fallbackGroup;
   }
 
   /**
@@ -302,6 +335,9 @@ export class SpineModelLibrary {
       throw new Error('无法从所选 ZIP 文件解压内容，请确认选择的是有效的 Spine 2D ZIP 压缩包');
     }
 
+    // BD2 流水线打包清单（存在时启用角色分组/中文名/静态包识别）
+    stage.manifest = this.readSkinManifest(stage.stagingDir);
+
     // 收集骨架候选文件
     const skelFiles = new Array<string>();
     for (const file of allFiles) {
@@ -311,6 +347,9 @@ export class SpineModelLibrary {
     }
     if (skelFiles.length === 0) {
       this.cleanupTemp(stage.stagingDir, stage.zipTmpPath);
+      if (stage.manifest !== null && stage.manifest.category === 'static') {
+        throw new Error('该压缩包为静态立绘图集（不含 Spine 骨骼数据），本应用仅支持 Spine 骨骼模型导入');
+      }
       throw new Error('压缩包内未找到 Spine .skel / .json 骨骼数据文件');
     }
 
@@ -367,7 +406,8 @@ export class SpineModelLibrary {
     seenHashes: Set<string>): Promise<StagedImportResult> {
     const result = new StagedImportResult();
     for (const skelFullPath of stage.skelFiles) {
-      const outcome = await this.importOneModel(skelFullPath, stage.stagingDir, group, seenHashes);
+      const outcome = await this.importOneModel(skelFullPath, stage.stagingDir, group, seenHashes,
+        stage.manifest);
       if (outcome.status === 'imported' && outcome.item !== null) {
         result.imported.push(outcome.item);
       } else if (outcome.status === 'duplicate') {
@@ -405,7 +445,7 @@ export class SpineModelLibrary {
    * 依赖集复制并行执行（Promise.all），贴图/config/备选骨架失败仅记录不中断。
    */
   private async importOneModel(skelFullPath: string, stagingDir: string, group: string,
-    seenHashes: Set<string>): Promise<ImportOneOutcome> {
+    seenHashes: Set<string>, manifest: SkinManifest | null): Promise<ImportOneOutcome> {
     const outcome = new ImportOneOutcome();
     try {
       const skelName = baseName(skelFullPath);
@@ -424,7 +464,14 @@ export class SpineModelLibrary {
           }
         }
       }
-      const modelName = rawName.length > 0 ? rawName : 'Spine Model';
+      let modelName = rawName.length > 0 ? rawName : 'Spine Model';
+      // BD2 包：加清单类别中文前缀（如「主立绘·char000001」）；条目未命中保持原名
+      if (manifest !== null && modelRoot !== stagingDir) {
+        const entry = manifest.findEntryByDirName(baseName(modelRoot));
+        if (entry !== null && entry.kindLabel.length > 0) {
+          modelName = `${entry.kindLabel}·${modelName}`;
+        }
+      }
 
       // 匹配 atlas：同 basename 优先，否则目录内唯一 atlas
       const matchedAtlas = findMatchedAtlas(dirFiles, base);
@@ -1213,6 +1260,11 @@ function startsWithIgnoreCase(name: string, prefix: string): boolean {
 
 /** 骨架候选判定（对齐 Android 版规则）。 */
 function isSkelCandidate(fullPath: string): boolean {
+  // BD2 流水线清单文件：非骨架，显式排除（避免 .json 文本嗅探隐性依赖内容关键词）
+  const fileName = baseName(fullPath);
+  if (fileName === '_skin_manifest.json' || fileName === '_atlas_check.json') {
+    return false;
+  }
   const lower = fullPath.toLowerCase();
   if (lower.endsWith('.skel') || lower.endsWith('.skel.bytes')) {
     return true;
