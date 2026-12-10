@@ -39,6 +39,14 @@ export class WidgetCoordinator {
 
   /** 手动"立即更新卡片"：截取当前帧更新快照并刷新卡片。 */
   updateNow(): void {
+    // 管线期间槽 0 为临时模型：截帧会把临时模型存进卡片快照（与主模型名不符），拦截
+    if (this.deps.isThumbGenerating()) {
+      this.deps.showToast($r('app.string.toast_slot_busy'));
+      return;
+    }
+    if (this.deps.isCapturing() || !this.deps.isWebReady()) {
+      return;
+    }
     this.deps.startCapture(CAPTURE_PURPOSE_WIDGET_MANUAL);
   }
 

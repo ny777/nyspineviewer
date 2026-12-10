@@ -189,6 +189,10 @@
       "value": "已重置位置与缩放"
     },
     {
+      "name": "toast_slot_busy",
+      "value": "缩略图生成中，请稍候"
+    },
+    {
       "name": "group_ungrouped",
       "value": "未分组"
     },

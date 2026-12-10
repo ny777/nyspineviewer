@@ -118,16 +118,21 @@ struct Index {
     getMainModelId: (): string => this.mainModelId,
     getSlotPma: (slot: number): boolean => this.slotUi[slot].pma,
     isMainSlotHidden: (): boolean => !this.slotVisible[0],
+    isSlotVisible: (slot: number): boolean => this.slotVisible[slot],
+    setSlotVisible: (slot: number, visible: boolean): void => {
+      this.applySlotVisible(slot, visible);
+    },
+    getSubModelId: (): string => this.subModelId,
     onThumbSaved: (modelId: string): void => {
       this.markThumbGenerated(modelId);
     },
     restoreMainSlot: (mainWasHidden: boolean): void => {
-      this.loadSlotModel(0);
-      if (mainWasHidden) {
-        this.slotVisible[0] = false;
-        this.slotVisible = this.slotVisible.slice();
-        this.sendCommand({ cmd: BridgeCmdNames.SET_SLOT_VISIBLE, slot: 0, visible: false });
-      }
+      this.loadSlotModel(0).then((): void => {
+        // LOAD_MODEL 已下发后再恢复隐藏（Web 端加载即显示，先发隐藏会被加载覆盖）
+        if (mainWasHidden) {
+          this.applySlotVisible(0, false);
+        }
+      });
     },
     showResult: (okCount: number, total: number): void => {
       if (okCount === total) {
@@ -816,7 +821,7 @@ struct Index {
       cmd: BridgeCmdNames.SET_PLAYLIST,
       slot: slot,
       names: ui.playlist,
-      enabled: ui.playlistEnabled
+      enabled: ui.playlistEnabled && ui.playlist.length > 0
     });
   }
 
@@ -898,6 +903,7 @@ struct Index {
     // 不回写偏好——避免临时模型的动画/皮肤/轮播覆盖主模型的持久化偏好。
     // Web 侧自行解析默认动画（desired > idle_motion > first）用于截帧。
     if (this.thumbGenerating && event.slot === 0 && event.modelId !== this.mainModelId) {
+      this.thumbPipeline.notifyLoadResult(event.modelId, true);
       return;
     }
     this.updateSlotUi(event.slot, (state: SlotUiState): void => {
@@ -936,7 +942,7 @@ struct Index {
       cmd: BridgeCmdNames.SET_PLAYLIST,
       slot: event.slot,
       names: ui.playlist,
-      enabled: ui.playlistEnabled
+      enabled: ui.playlistEnabled && ui.playlist.length > 0
     });
     if (this.widgetAutoUpdate) {
       this.widget.scheduleCapture();
@@ -952,6 +958,10 @@ struct Index {
       event.slot, event.code, event.message);
     if (event.slot === 0) {
       this.modelLoading = false;
+    }
+    // 缩略图管线：槽 0 加载失败按在飞模型归因，通知管线跳过（截帧失败走 CAPTURE_ERROR 独立通道）
+    if (this.thumbGenerating && event.slot === 0 && event.code !== 'CAPTURE_ERROR') {
+      this.thumbPipeline.notifyLoadFailure();
     }
     if (event.code === 'CAPTURE_ERROR') {
       this.capture.abort();
@@ -1141,6 +1151,11 @@ struct Index {
 
   /** 选择模型到指定槽位（运行时版本门禁：已集成 3.8 / 4.0 / 4.1 / 4.2 + 偏好持久化 + 下发加载）。 */
   private applyModelSelection(slot: number, modelId: string): void {
+    // 管线期间两槽均锁定：槽 0 与管线加载竞争，槽 1 中途加载变可见会污染缩略图
+    if (this.thumbGenerating) {
+      this.notifySlotLocked();
+      return;
+    }
     const library = this.library;
     const prefs = this.prefs;
     if (library === null || prefs === null) {
@@ -1168,6 +1183,11 @@ struct Index {
 
   /** 清空槽位模型：置空偏好 + 复位槽位 UI + 下发 CLEAR_SLOT（模型仍保留在库中）。 */
   private clearSlotModel(slot: number): void {
+    // 管线期间两槽均锁定（cleanupSlotsForDeleted 不经此函数，删除联动不受影响）
+    if (this.thumbGenerating) {
+      this.notifySlotLocked();
+      return;
+    }
     const prefs = this.prefs;
     if (prefs === null) {
       return;
@@ -1470,8 +1490,23 @@ struct Index {
     });
   }
 
+  /** 缩略图管线期间槽 0 被临时模型占用：拦截会作用于临时模型的控制入口。 */
+  private isSlotLocked(slot: number): boolean {
+    return this.thumbGenerating && slot === 0;
+  }
+
+  /** 拦截提示（管线期间操作被锁的槽位）。 */
+  private notifySlotLocked(): void {
+    this.getUIContext().getPromptAction().showToast({ message: $r('app.string.toast_slot_busy') });
+  }
+
   private switchSlot(slot: number): void {
     if (slot === this.selectedSlot) {
+      return;
+    }
+    // 管线期间禁止把控制目标切到槽 0（临时模型）
+    if (this.isSlotLocked(slot)) {
+      this.notifySlotLocked();
       return;
     }
     this.selectedSlot = slot;
@@ -1485,12 +1520,23 @@ struct Index {
 
   /** 切换槽位模型显隐（pill 点按）：下发 Web 命令；隐藏当前控制目标时自动切到另一槽位。 */
   private toggleSlotVisible(slot: number): void {
-    this.slotVisible[slot] = !this.slotVisible[slot];
-    this.slotVisible = this.slotVisible.slice();
-    this.sendCommand({ cmd: BridgeCmdNames.SET_SLOT_VISIBLE, slot: slot, visible: this.slotVisible[slot] });
-    if (!this.slotVisible[slot] && this.selectedSlot === slot) {
+    // 管线期间两槽均锁定：槽 0 显隐影响截帧，槽 1 显隐会污染缩略图
+    if (this.thumbGenerating) {
+      this.notifySlotLocked();
+      return;
+    }
+    const next = !this.slotVisible[slot];
+    this.applySlotVisible(slot, next);
+    if (!next && this.selectedSlot === slot) {
       this.switchSlot(slot === 0 ? 1 : 0);
     }
+  }
+
+  /** 设置槽位显隐（同步 @State + 下发命令）。 */
+  private applySlotVisible(slot: number, visible: boolean): void {
+    this.slotVisible[slot] = visible;
+    this.slotVisible = this.slotVisible.slice();
+    this.sendCommand({ cmd: BridgeCmdNames.SET_SLOT_VISIBLE, slot: slot, visible: visible });
   }
 
   private togglePlay(): void {
@@ -1501,6 +1547,11 @@ struct Index {
 
   /** 手动选动画（持久化）与轮换切换（会话级）共用：persist=false 时不写偏好。 */
   private pickAnimation(slot: number, name: string, persist: boolean): void {
+    // 管线期间禁止操作槽 0 临时模型（rotateAnimations 已在入口整体避让）
+    if (this.isSlotLocked(slot)) {
+      this.notifySlotLocked();
+      return;
+    }
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       state.currentAnimation = name;
     });
@@ -1524,7 +1575,8 @@ struct Index {
       }
       const ui = this.slotUi[slot];
       // 轮播列表启用的槽位已在自动循环，避开定时轮换
-      if (ui.playlistEnabled) {
+      // （空列表多选模式下 Web 侧实际未启用轮播，仍参与定时轮换）
+      if (ui.playlistEnabled && ui.playlist.length > 0) {
         continue;
       }
       if (ui.animations.length < 2) {
@@ -1585,6 +1637,10 @@ struct Index {
   }
 
   private toggleSkin(name: string): void {
+    if (this.isSlotLocked(this.selectedSlot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const slot = this.selectedSlot;
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       if (state.selectedSkins.includes(name)) {
@@ -1605,6 +1661,10 @@ struct Index {
   }
 
   private togglePma(slot: number, pma: boolean): void {
+    if (this.isSlotLocked(slot)) {
+      this.notifySlotLocked();
+      return;
+    }
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       state.pma = pma;
     });
@@ -1618,6 +1678,10 @@ struct Index {
 
   /** 切换当前控制目标槽位的水平镜像（持久化 + 下发 Web scaleX 取反）。 */
   private toggleMirror(): void {
+    if (this.isSlotLocked(this.selectedSlot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const slot = this.selectedSlot;
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       state.mirrored = !state.mirrored;
@@ -1633,6 +1697,10 @@ struct Index {
 
   /** 设置页：槽位整体透明度百分比（10-100，持久化 + 下发 Web skeleton.color.a）。 */
   private setSlotAlpha(slot: number, percent: number): void {
+    if (this.isSlotLocked(slot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const value = clampInt(Math.round(percent), 10, 100);
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       state.alpha = value;
@@ -1647,6 +1715,10 @@ struct Index {
 
   /** 设置页：槽位播放速度（0.25-2，两位小数，持久化 + 下发 Web timeScale）。 */
   private setSlotSpeed(slot: number, speed: number): void {
+    if (this.isSlotLocked(slot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const value = clampFloat2(speed, 0.25, 2);
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       state.speed = value;
@@ -1676,6 +1748,10 @@ struct Index {
 
   /** 控制条：轮播模式开关（当前控制目标槽位，持久化 + 下发）。 */
   private togglePlaylistMode(): void {
+    if (this.isSlotLocked(this.selectedSlot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const slot = this.selectedSlot;
     // 无长度门槛：空列表也允许进入多选模式（Web 侧对空列表自动禁用轮播，仅保持底层动画）；
     // 关闭时 Web 侧恢复单动画循环。
@@ -1687,7 +1763,7 @@ struct Index {
       cmd: BridgeCmdNames.SET_PLAYLIST,
       slot: slot,
       names: ui.playlist,
-      enabled: ui.playlistEnabled
+      enabled: ui.playlistEnabled && ui.playlist.length > 0
     });
     const prefs = this.prefs;
     if (prefs !== null) {
@@ -1698,6 +1774,10 @@ struct Index {
 
   /** 控制条：轮播列表成员切换（当前控制目标槽位，追加到末尾/移除，持久化 + 下发）。 */
   private togglePlaylistItem(name: string): void {
+    if (this.isSlotLocked(this.selectedSlot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const slot = this.selectedSlot;
     this.updateSlotUi(slot, (state: SlotUiState): void => {
       if (state.playlist.includes(name)) {
@@ -1716,7 +1796,7 @@ struct Index {
       cmd: BridgeCmdNames.SET_PLAYLIST,
       slot: slot,
       names: ui.playlist,
-      enabled: ui.playlistEnabled
+      enabled: ui.playlistEnabled && ui.playlist.length > 0
     });
     const prefs = this.prefs;
     if (prefs !== null) {
@@ -1806,6 +1886,10 @@ struct Index {
   }
 
   private resetTransform(): void {
+    if (this.isSlotLocked(this.selectedSlot)) {
+      this.notifySlotLocked();
+      return;
+    }
     const slot = this.selectedSlot;
     this.sendCommand({ cmd: BridgeCmdNames.SET_TRANSFORM, slot: slot, scale: 1, x: 0, y: 0 });
     const prefs = this.prefs;

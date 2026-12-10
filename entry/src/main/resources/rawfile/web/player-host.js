@@ -235,6 +235,10 @@
     var slot = slots[slotIdx];
     disposeSlot(slotIdx);
     slot.reset();
+    // 加载令牌：新一轮加载使旧异步链全部作废（旧链回调静默短路，不回调事件）
+    slot.loadSeq = (slot.loadSeq || 0) + 1;
+    var loadToken = slot.loadSeq;
+    var stale = function () { return slot.loadSeq !== loadToken; };
     slot.visible = true; // 加载即显示：新设置的模型必然可见，避免"设置了却看不见"
     slot.status = 'loading';
     slot.modelId = String(msg.modelId || '');
@@ -263,7 +267,9 @@
     }
 
     ensureRuntime(slot.version).then(function (spine) {
+      if (stale()) { return null; }
       return fetchText(modelUrl(slot.modelId, slot.atlasFile)).then(function (atlasText) {
+        if (stale()) { return null; }
         if (slot.version === '3.8') {
           // 3.8: TextureAtlas 构造需要同步 textureLoader（解析期立即 setFilters 且用贴图尺寸计算 UV），
           // 必须先并行加载全部 page 图，再以同步 loader 构造 atlas；纹理归 slot.textures 统一释放。
@@ -274,6 +280,7 @@
             jobs38.push(loadImage(modelUrl(slot.modelId, pages38[j].name)));
           }
           return Promise.all(jobs38).then(function (imgs) {
+            if (stale()) { return null; }
             var imgMap = {};
             var mipMap = {};
             var k;
@@ -302,9 +309,11 @@
           }(pages[i])));
         }
         return Promise.all(textureJobs).then(function () {
+          if (stale()) { return null; }
           return atlas;
         });
       }).then(function (atlas) {
+        if (!atlas || stale()) { return null; }
         var attachmentLoader = new spine.AtlasAttachmentLoader(atlas);
         var isJson = slot.skelFile.toLowerCase().endsWith('.json');
         var data;
@@ -321,6 +330,7 @@
           return binaryReader.readSkeletonData(new Uint8Array(buf));
         });
       }).then(function (skeletonData) {
+        if (!skeletonData || stale()) { return; }
         var spine = runtimeCache[slot.version];
         slot.rt = spine; // 供渲染循环做版本分支（如 4.2 Physics）
         var skeleton = new spine.Skeleton(skeletonData);
@@ -380,6 +390,7 @@
         renderFrame(0); // 立即出画面，不等下一帧
       });
     }).catch(function (err) {
+      if (stale()) { return; } // 过期链错误不上报，避免污染下一次加载的等待
       slot.status = 'error';
       notifyError(slotIdx, 'LOAD_FAILED', (err && err.message) || err);
     });
@@ -766,8 +777,13 @@
 
   // 分块传输：base64 按 256KB 切片经 onCaptureFrameChunk 回传，
   // 全部发完后用 onCaptureFrame 发完成信号（规避单次桥回调体积上限）。
-  function cmdCaptureFrame() {
+  function cmdCaptureFrame(msg) {
     try {
+      // 缩略图用途就绪校验：槽 0 模型未就绪直接报错，避免空场景截帧出黑图
+      if (msg && msg.purpose === 'thumb' && (!slots[0].skeleton || slots[0].status !== 'loaded')) {
+        notifyError(0, 'CAPTURE_ERROR', '缩略图截帧时模型未就绪');
+        return;
+      }
       renderFrame(0); // 与 toDataURL 同一同步块内，避免 WebGL 缓冲被合成清空
       var dataUrl = canvas.toDataURL('image/png');
       var base64 = dataUrl.substring(dataUrl.indexOf(',') + 1);

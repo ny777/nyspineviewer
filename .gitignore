@@ -14,3 +14,11 @@
 .deveco/
 .uitmp/
 .tmp_shots/
+# 本地修复备份与签名材料副本（不入库）
+.fix-backup*/
+*.log
+# 本地检查报告（不入库）
+project-check-report.md
+slot-review-report.md
+# 模型测试包等 ZIP 不入库（版权归属模型作者，禁止分发）
+*.zip

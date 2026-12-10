@@ -36,6 +36,12 @@ export interface ThumbDeps {
   getMainModelId: () => string;
   getSlotPma: (slot: number) => boolean;
   isMainSlotHidden: () => boolean;
+  /** 槽位显隐读取（隐藏副模型防入图）。 */
+  isSlotVisible: (slot: number) => boolean;
+  /** 槽位显隐设置（更新宿主状态 + 下发命令）。 */
+  setSlotVisible: (slot: number, visible: boolean) => void;
+  /** 副模型 id（仅槽 1 有模型时才需要隐藏防入图）。 */
+  getSubModelId: () => string;
   onThumbSaved: (modelId: string) => void;
   /** 管线结束后恢复主模型（含隐藏状态还原）。 */
   restoreMainSlot: (mainWasHidden: boolean) => void;
@@ -47,6 +53,9 @@ export class ThumbPipeline {
   private readonly deps: ThumbDeps;
   private pendingModelId: string = '';
   private captureResolve: ((ok: boolean) => void) | null = null;
+  /** 当前等待加载结果的在飞模型 id（modelId 匹配防线：迟到/过期事件忽略）。 */
+  private loadingModelId: string = '';
+  private loadFinisher: ((ok: boolean) => void) | null = null;
 
   constructor(deps: ThumbDeps) {
     this.deps = deps;
@@ -74,6 +83,22 @@ export class ThumbPipeline {
     }
   }
 
+  /** 宿主转发：单模型加载完成（onModelLoaded；modelId 与在飞模型匹配才生效，迟到/过期事件忽略）。 */
+  notifyLoadResult(modelId: string, ok: boolean): void {
+    if (this.loadingModelId.length === 0 || modelId !== this.loadingModelId) {
+      return;
+    }
+    this.finishLoad(ok);
+  }
+
+  /** 宿主转发：槽 0 加载失败（onError 无 modelId，归因当前在飞模型）。 */
+  notifyLoadFailure(): void {
+    if (this.loadFinisher === null) {
+      return;
+    }
+    this.finishLoad(false);
+  }
+
   /**
    * 串行生成缩略图：逐个加载到槽 0 → 稳帧 → 截帧存缩略图，完成后恢复主模型。
    * 运行期间抑制 widget 自动截帧（宿主 scheduleCapture guard）。
@@ -88,6 +113,11 @@ export class ThumbPipeline {
     const restoreId = this.deps.getMainModelId();
     // 管线会 LOAD_MODEL 到槽 0（Web 端加载即显示）：结束后需恢复用户原本对主模型的隐藏状态
     const mainWasHidden = this.deps.isMainSlotHidden();
+    // 副模型隐藏防入图：仅槽 1 有模型且可见时隐藏，结束后还原
+    const subWasVisible = this.deps.getSubModelId().length > 0 && this.deps.isSlotVisible(1);
+    if (subWasVisible) {
+      this.deps.setSlotVisible(1, false);
+    }
     let okCount = 0;
     let current = 0;
     try {
@@ -98,11 +128,12 @@ export class ThumbPipeline {
         }
         current++;
         this.deps.setProgress(current, ids.length);
+        this.loadingModelId = id;
         await this.loadModelForThumb(model);
-        const ready = await this.waitUntil((): boolean => !this.deps.isModelLoading(), THUMB_MODEL_TIMEOUT_MS);
+        const ready = await this.waitForLoadResult(THUMB_MODEL_TIMEOUT_MS);
         if (!ready) {
           this.deps.setModelLoading(false);
-          hilog.warn(LOG_DOMAIN, TAG, 'thumb model load timeout id=%{public}s', id);
+          hilog.warn(LOG_DOMAIN, TAG, 'thumb model load failed/timeout id=%{public}s', id);
           continue;
         }
         await this.delay(THUMB_SETTLE_MS);
@@ -123,9 +154,14 @@ export class ThumbPipeline {
       this.deps.setGenerating(false);
       this.captureResolve = null;
       this.pendingModelId = '';
+      this.loadFinisher = null;
+      this.loadingModelId = '';
       this.deps.setProgress(0, 0);
       if (restoreId.length > 0 && restoreId === this.deps.getMainModelId()) {
         this.deps.restoreMainSlot(mainWasHidden);
+      }
+      if (subWasVisible) {
+        this.deps.setSlotVisible(1, true);
       }
     }
     this.deps.showResult(okCount, ids.length);
@@ -164,20 +200,34 @@ export class ThumbPipeline {
     });
   }
 
-  /** 轮询等待条件成立（100ms 间隔，超时返回 false）。 */
-  private waitUntil(cond: () => boolean, timeoutMs: number): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
+  /** 等待单模型加载结果：成功/失败/超时三路归一，超时按失败。 */
+  private waitForLoadResult(timeoutMs: number): Promise<boolean> {
     return new Promise<boolean>((resolve: (ok: boolean) => void) => {
-      const check = (): void => {
-        if (cond()) {
-          resolve(true);
-        } else if (Date.now() > deadline) {
-          resolve(false);
-        } else {
-          setTimeout(check, 100);
+      let settled = false;
+      let timerId = -1;
+      const finish = (ok: boolean): void => {
+        if (settled) {
+          return;
         }
+        settled = true;
+        clearTimeout(timerId);
+        this.loadingModelId = '';
+        this.loadFinisher = null;
+        resolve(ok);
       };
-      setTimeout(check, 100);
+      timerId = setTimeout((): void => {
+        finish(false);
+      }, timeoutMs);
+      this.loadFinisher = finish;
     });
+  }
+
+  private finishLoad(ok: boolean): void {
+    this.loadingModelId = '';
+    const f = this.loadFinisher;
+    this.loadFinisher = null;
+    if (f !== null) {
+      f(ok);
+    }
   }
 }

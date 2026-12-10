@@ -46,7 +46,7 @@ export class CaptureCoordinator {
     this.chunks = [];
     this.total = 0;
     this.deps.setCapturing(true);
-    this.deps.sendCommand({ cmd: BridgeCmdNames.CAPTURE_FRAME });
+    this.deps.sendCommand({ cmd: BridgeCmdNames.CAPTURE_FRAME, purpose });
     this.timerId = setTimeout((): void => {
       this.timerId = -1;
       if (this.running) {

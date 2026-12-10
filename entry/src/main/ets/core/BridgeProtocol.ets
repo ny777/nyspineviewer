@@ -43,6 +43,8 @@ export interface BridgeCommand {
   speed?: number;
   /** 全局动画过渡混合秒数 0-0.5（setMix 专用）。 */
   mix?: number;
+  /** 截帧用途（captureFrame 专用）：'gallery' | 'widget' | 'widget-manual' | 'thumb'，JS 侧 thumb 用途校验槽 0 就绪。 */
+  purpose?: string;
   /** 轮播动画名列表，按点选顺序（setPlaylist 专用）。 */
   names?: Array<string>;
   /** 轮播开关（setPlaylist 专用）。 */
